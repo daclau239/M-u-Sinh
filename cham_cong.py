@@ -1,5 +1,4 @@
 import streamlit as st
-import pandas as pd
 import requests
 import hashlib
 import hmac
@@ -7,33 +6,17 @@ import io
 import calendar
 from datetime import date, datetime
 
-# ============================================================
-# 🕘 CHẤM CÔNG LỊCH 3 CA — BẢN GIAO DIỆN MỚI
-# ============================================================
-# Luồng (giữ nguyên):
-# 1) Mở lịch tháng.
-# 2) Tick ca Sáng / Chiều / Tối.
-# 3) Checkbox chỉ thay đổi "bản nháp" trong session.
-# 4) Bấm DUY NHẤT 1 LẦN: "LƯU LỊCH THÁNG".
-# 5) App đồng bộ TOÀN BỘ tháng lên Supabase.
-#
-# Secrets:
-# SUPABASE_URL = "https://....supabase.co"
-# SUPABASE_SECRET_KEY = "sb_secret_..."
-# ============================================================
+from datetime import timezone, timedelta
+from html import escape
+from time import monotonic
 
-st.set_page_config(
-    page_title="Web Chấm Công",
-    page_icon="🕘",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
+st.set_page_config(page_title="Chấm công", page_icon="📅", layout="wide",
+                   initial_sidebar_state="auto")
+VN = timezone(timedelta(hours=7))
+today = datetime.now(VN).date()
+state = st.session_state
 SHIFTS = ["Sáng", "Chiều", "Tối"]
 SHIFT_ICONS = {"Sáng": "☀️", "Chiều": "🌤️", "Tối": "🌙"}
-# Mã ASCII cho từng ca — dùng làm key widget để CSS tô màu theo ca
-SHIFT_CODE = {"Sáng": "sang", "Chiều": "chieu", "Tối": "toi"}
-
 WEEKDAYS = ["T2", "T3", "T4", "T5", "T6", "T7", "CN"]
 
 # ============================================================
@@ -50,47 +33,64 @@ REST_URL = f"{SUPABASE_URL}/rest/v1" if SUPABASE_URL else ""
 
 
 # ============================================================
-# SQL SETUP / MIGRATION
-# ============================================================
-SQL_SETUP = r"""
--- CHẠY 1 LẦN TRONG SUPABASE SQL EDITOR
+def headers():
+    return {
+        "apikey": SUPABASE_SECRET_KEY,
+        "Content-Type": "application/json",
+    }
 
--- 1. Users
-create table if not exists public.users (
-    id uuid primary key default gen_random_uuid(),
-    username text unique not null,
-    password_hash text not null,
-    full_name text not null,
-    role text not null default 'employee'
-        check (role in ('admin','employee')),
-    department text default '',
-    position text default '',
-    active boolean not null default true,
-    created_at timestamptz not null default now()
-);
 
--- 2. Attendance / lịch ca
-create table if not exists public.attendance (
-    id uuid primary key default gen_random_uuid(),
-    username text not null,
-    work_date date not null,
-    shift text not null default 'Sáng',
-    scheduled boolean not null default true,
-    hours numeric(8,2) not null default 0,
-    check_in text default '',
-    check_out text default '',
-    status text default 'Đã xếp ca',
-    note text default '',
-    created_at timestamptz not null default now(),
-    updated_at timestamptz not null default now()
-);
+class SupabaseError(RuntimeError):
+    """Thông báo có thể hiển thị mà không lộ dữ liệu phản hồi."""
 
--- Nếu attendance cũ đã tồn tại thì bổ sung cột
-alter table public.attendance
-add column if not exists shift text;
 
-alter table public.attendance
-add column if not exists scheduled boolean default true;
+class SchemaError(SupabaseError):
+    pass
 
-alter table public.attendance
-add column if not exists hours numeric(8,2) default 0;
+
+def sb_request(method, table, params=None, payload=None, prefer=None):
+    if not SUPABASE_URL or not SUPABASE_SECRET_KEY:
+        raise RuntimeError("Chưa cấu hình Supabase Secrets.")
+
+    h = headers()
+    if prefer:
+        h["Prefer"] = prefer
+
+    try:
+        if "_http" not in state:
+            state._http = requests.Session()
+        r = state._http.request(
+            method,
+            f"{REST_URL}/{table}",
+            params=params or {},
+            json=payload,
+            headers=h,
+            timeout=(5, 20), allow_redirects=False,
+        )
+
+    except requests.exceptions.Timeout as exc:
+        raise SupabaseError("Supabase phản hồi quá chậm. Kiểm tra dữ liệu trước khi lưu lại.") from exc
+    except requests.exceptions.RequestException as exc:
+        raise SupabaseError("Không kết nối được Supabase. Kiểm tra mạng và SUPABASE_URL.") from exc
+
+    status = r.status_code
+    if status == 526:
+        raise SupabaseError(
+            "HTTP 526 — Cloudflare không xác minh được chứng chỉ SSL của máy chủ Supabase. "
+            "Kiểm tra trạng thái dự án và SUPABASE_URL. Nếu dự án đang Paused, hãy chọn Restore."
+        )
+    if 300 <= status < 400:
+        raise SupabaseError("Kiểm tra địa chỉ dự án trong SUPABASE_URL.")
+    if status == 409 and table == "users":
+        raise SupabaseError("Tên đăng nhập đã tồn tại. Hãy chọn tên khác.")
+    if not r.ok:
+        try:
+            data = r.json()
+        except ValueError:
+            data = {}
+        code = data.get("code") if isinstance(data, dict) else None
+        if code in ("42P01", "42703", "PGRST204", "PGRST205"):
+            raise SchemaError(f"Supabase {code} — Không tìm thấy bảng hoặc cột khi truy vấn {table}. Kiểm tra cả bộ nhớ đệm schema.")
+        if status in (401, 403):
+            raise SupabaseError(f"HTTP {status} — Kiểm tra API key và quyền truy cập Supabase.")
+        if status >= 500:
